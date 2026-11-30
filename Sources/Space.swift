@@ -25,6 +25,8 @@ private let switchFlags: CGEventFlags = [.maskControl, .maskSecondaryFn]
 // Below the top edge of the window, in the title bar. The x offset is to the
 // right of the close, minimize and zoom buttons.
 private let grabOffset = CGPoint(x: 100, y: 5)
+// Keeps the press point off the zoom button.
+private let grabMargin: CGFloat = 8
 private let pollInterval: TimeInterval = 0.02
 private let switchTimeout: TimeInterval = 1.0
 // The active Space ID changes before the switch animation ends. A mouse up
@@ -130,16 +132,9 @@ final class SpaceMover {
               let sizeValue = axValue(window, kAXSizeAttribute),
               AXValueGetValue(sizeValue, .cgSize, &size) else { return }
 
-        let grab = CGPoint(x: position.x + min(grabOffset.x, size.width / 2), y: position.y + grabOffset.y)
+        guard let grab = grabPoint(of: window, position: position, size: size) else { return }
         let display = displayWithSpaces(at: grab)
         guard !isAtEdge(direction, on: display) else { return }
-        // Another window can cover the title bar, or the grab point can be off
-        // screen. Then the mouse down and the drag go to a different window.
-        var hit: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(grab.x), Float(grab.y), &hit) == .success,
-              let hit else { return }
-        guard CFEqual(hit, window)
-            || (attribute(hit, kAXWindowAttribute) as AXUIElement?).map({ CFEqual($0, window) }) == true else { return }
         guard let source = CGEventSource(stateID: .privateState),
               let cursor = CGEvent(source: nil)?.location,
               let startSpace = currentSpace(on: display) else { return }
@@ -182,6 +177,22 @@ final class SpaceMover {
             Thread.sleep(forTimeInterval: pollInterval)
         }
         Thread.sleep(forTimeInterval: settleDelay)
+    }
+
+    private func grabPoint(of window: AXUIElement, position: CGPoint, size: CGSize) -> CGPoint? {
+        let titleBarPoint = CGPoint(x: position.x + min(grabOffset.x, size.width / 2), y: position.y + grabOffset.y)
+        if acceptsGrab(at: titleBarPoint, of: window) { return titleBarPoint }
+        // An app that draws its title bar with web content can have drag
+        // areas only in some parts of the title bar. In such an app, the
+        // row of the window buttons can be a drag area.
+        var buttonPosition = CGPoint.zero, buttonSize = CGSize.zero
+        guard let zoomButton = attribute(window, kAXZoomButtonAttribute) as AXUIElement?,
+              let buttonPositionValue = axValue(zoomButton, kAXPositionAttribute),
+              AXValueGetValue(buttonPositionValue, .cgPoint, &buttonPosition),
+              let buttonSizeValue = axValue(zoomButton, kAXSizeAttribute),
+              AXValueGetValue(buttonSizeValue, .cgSize, &buttonSize) else { return nil }
+        let buttonRowPoint = CGPoint(x: buttonPosition.x + buttonSize.width + grabMargin, y: buttonPosition.y + buttonSize.height / 2)
+        return acceptsGrab(at: buttonRowPoint, of: window) ? buttonRowPoint : nil
     }
 
     private func postMouse(_ type: CGEventType, at point: CGPoint, source: CGEventSource) {
@@ -262,6 +273,22 @@ final class SpaceMover {
 
     private func spaceID(_ space: [String: Any]) -> UInt64? {
         (space["ManagedSpaceID"] as? NSNumber)?.uint64Value ?? (space["id64"] as? NSNumber)?.uint64Value
+    }
+
+    // Another window can cover the title bar, or the point can be off screen.
+    // Then the mouse down and the drag go to a different window. An app that
+    // draws its title bar with web content can have content at the press
+    // point. A scroll area is window content, and a mouse down on it does not
+    // drag the window. A press on a button operates the button and does not
+    // drag the window.
+    private func acceptsGrab(at point: CGPoint, of window: AXUIElement) -> Bool {
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
+              let hit else { return false }
+        guard CFEqual(hit, window)
+            || (attribute(hit, kAXWindowAttribute) as AXUIElement?).map({ CFEqual($0, window) }) == true else { return false }
+        let role = attribute(hit, kAXRoleAttribute) as String?
+        return role != kAXScrollAreaRole && role != kAXButtonRole
     }
 
     private func axValue(_ element: AXUIElement, _ name: String) -> AXValue? {
