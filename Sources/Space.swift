@@ -36,6 +36,8 @@ private let grabDelay: TimeInterval = 0.05
 
 enum SpaceDirection {
     case left, right
+
+    var name: String { self == .left ? "left" : "right" }
 }
 
 private struct MouseState {
@@ -84,22 +86,44 @@ final class SpaceMover {
         }
     }
 
-    func switchSpace(_ direction: SpaceDirection) {
-        if moving.withLock({ $0 }) { return }
-        queue.async { self.postSwitch(direction) }
+    // The Bool result is true when the request is accepted. The caller passes
+    // the key on when it is false.
+    func switchSpace(_ direction: SpaceDirection, isRepeat: Bool = false) -> Bool {
+        if moving.withLock({ $0 }) {
+            spaceLogger.notice("space switch request dropped, because a window move is in progress")
+            return false
+        }
+        let queuedAt = ContinuousClock.now
+        queue.async {
+            let start = ContinuousClock.now
+            self.postSwitch(direction)
+            let message = "space switch posted, queue wait \((start - queuedAt).milliseconds) ms, took \((ContinuousClock.now - start).milliseconds) ms"
+            // A held key repeats, so only the first key down is worth a persisted line.
+            if isRepeat {
+                spaceLogger.debug("\(message, privacy: .public)")
+            } else {
+                spaceLogger.notice("\(message, privacy: .public)")
+            }
+        }
+        return true
     }
 
-    func moveWindow(_ direction: SpaceDirection) {
+    func moveWindow(_ direction: SpaceDirection) -> Bool {
         let claimed = moving.withLock { busy -> Bool in
             guard !busy else { return false }
             busy = true
             return true
         }
-        guard claimed else { return }
+        guard claimed else {
+            spaceLogger.notice("window move request dropped, because a window move is in progress")
+            return false
+        }
+        let queuedAt = ContinuousClock.now
         queue.async {
             defer { self.moving.withLock { $0 = false } }
-            self.moveOnQueue(direction)
+            self.moveOnQueue(direction, queuedAt: queuedAt)
         }
+        return true
     }
 
     // A private source has its own modifier state. With a shared source, the
@@ -118,7 +142,12 @@ final class SpaceMover {
 
     // The public API cannot move a window to another Space. The mover holds
     // the window by its title bar while the Space switches, as a user drag does.
-    private func moveOnQueue(_ direction: SpaceDirection) {
+    private func moveOnQueue(_ direction: SpaceDirection, queuedAt: ContinuousClock.Instant) {
+        let start = ContinuousClock.now
+        spaceLogger.notice("window move started, direction \(direction.name, privacy: .public), queue wait \((start - queuedAt).milliseconds) ms")
+        defer {
+            spaceLogger.notice("window move ended after \((ContinuousClock.now - start).milliseconds) ms")
+        }
         // The main thread waits for this queue only for the short mouseState
         // lock, and that lock does not wait for the main thread. So this sync
         // cannot deadlock.

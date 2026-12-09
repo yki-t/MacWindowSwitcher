@@ -47,9 +47,10 @@ final class Switcher {
     // runs after the open.
 
     func next() {
+        let queuedAt = ContinuousClock.now
         queue.async {
             if !self.isActive {
-                self.open { $0 > 1 ? 1 : 0 }
+                self.open(queuedAt: queuedAt) { $0 > 1 ? 1 : 0 }
             } else {
                 self.move(by: 1)
             }
@@ -57,9 +58,10 @@ final class Switcher {
     }
 
     func previous() {
+        let queuedAt = ContinuousClock.now
         queue.async {
             if !self.isActive {
-                self.open { $0 - 1 }
+                self.open(queuedAt: queuedAt) { $0 - 1 }
             } else {
                 self.move(by: -1)
             }
@@ -83,7 +85,8 @@ final class Switcher {
     }
 
     func commit() {
-        queue.async { self.commitOnQueue() }
+        let queuedAt = ContinuousClock.now
+        queue.async { self.commitOnQueue(queuedAt: queuedAt) }
     }
 
     func cancel() {
@@ -98,8 +101,13 @@ final class Switcher {
         DispatchQueue.main.async { self.panel.select(index) }
     }
 
-    private func commitOnQueue() {
+    private func commitOnQueue(queuedAt: ContinuousClock.Instant? = nil) {
         guard isActive else { return }
+        let start = ContinuousClock.now
+        let queueWait = queuedAt.map { start - $0 } ?? .zero
+        defer {
+            switcherLogger.notice("switcher commit finished, queue wait \(queueWait.milliseconds) ms, took \((ContinuousClock.now - start).milliseconds) ms")
+        }
         isActive = false
         let window = windows[selected]
         DispatchQueue.main.async {
@@ -109,10 +117,17 @@ final class Switcher {
         focus(window)
     }
 
-    private func open(selecting initial: (Int) -> Int) {
+    private func open(queuedAt: ContinuousClock.Instant, selecting initial: (Int) -> Int) {
+        let start = ContinuousClock.now
         let scanned = tracker.scanWindows()
+        let elapsed = ContinuousClock.now - start
+        if elapsed > .seconds(scanBudget) {
+            switcherLogger.warning("window scan took \(elapsed.milliseconds) ms, over the budget, and found \(scanned.count) windows")
+        }
+        let syncStart = ContinuousClock.now
         // The main thread never waits for this queue, so this sync cannot deadlock.
         let ordered = DispatchQueue.main.sync { tracker.sortByMRU(scanned) }
+        switcherLogger.notice("switcher open: queue wait \((start - queuedAt).milliseconds) ms, scan \(elapsed.milliseconds) ms, main thread wait \((ContinuousClock.now - syncStart).milliseconds) ms, \(ordered.count) windows")
         guard !ordered.isEmpty else { return }
         windows = ordered
         selected = initial(ordered.count)
@@ -120,6 +135,7 @@ final class Switcher {
         let index = selected
         DispatchQueue.main.async { [self] in
             self.panel.show(ordered, selected: index, thumbnail: self.thumbnailer.cached)
+            switcherLogger.notice("switcher panel shown, \((ContinuousClock.now - queuedAt).milliseconds) ms after the key")
             self.thumbnailer.capture(ordered, maxPointSize: thumbnailPointSize) { [weak self] id, image in
                 self?.panel.setThumbnail(image, for: id)
             }
@@ -216,6 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let switcher = Switcher()
         let spaceMover = SpaceMover()
         guard let hotKey = HotKey(switcher: switcher, spaceMover: spaceMover) else {
+            hotKeyLogger.fault("cannot create the event tap")
             FileHandle.standardError.write("WindowSwitcher: cannot create the event tap\n".data(using: .utf8)!)
             NSApp.terminate(nil)
             return

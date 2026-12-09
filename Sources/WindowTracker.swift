@@ -1,6 +1,9 @@
 import AppKit
 import ApplicationServices
 
+// Total time for one scanWindows() call.
+let scanBudget: TimeInterval = 1.0
+
 // Private API. The public Accessibility API does not give the CGWindowID of a
 // window, and ScreenCaptureKit identifies a window only by its CGWindowID.
 @_silgen_name("_AXUIElementGetWindow")
@@ -61,23 +64,62 @@ final class WindowTracker {
 
     // Only AX calls. It does not use mru or observers, so it can run on a
     // queue other than the main queue.
+    // The 0.3 s timeout applies to each call, so many applications that do not
+    // respond would add up to a long wait. The budget limits the total, and
+    // the switcher opens with the windows found so far.
     func scanWindows() -> [WindowInfo] {
         var windows: [WindowInfo] = []
-        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+        let deadline = ContinuousClock.now + .seconds(scanBudget)
+        let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+        var budgetExceeded = false
+        for (index, app) in apps.enumerated() {
+            if budgetExceeded || ContinuousClock.now >= deadline {
+                let skipped = apps[index...].map { $0.localizedName ?? "pid \($0.processIdentifier)" }
+                switcherLogger.warning("window scan budget exceeded, skipped apps: \(skipped.joined(separator: ", "), privacy: .public)")
+                break
+            }
+            // An application that returns kAXErrorCannotComplete does not
+            // respond. Each further call would wait for the full timeout.
+            var unresponsive = false
+            func read<T>(_ element: AXUIElement, _ name: String) -> T? {
+                guard !unresponsive else { return nil }
+                var value: CFTypeRef?
+                let error = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+                if error == .cannotComplete { unresponsive = true }
+                guard error == .success else { return nil }
+                return value as? T
+            }
+
             let appElement = AXUIElementCreateApplication(app.processIdentifier)
-            guard let elements: [AXUIElement] = attribute(appElement, kAXWindowsAttribute) else { continue }
-            for element in elements {
-                guard let subrole: String = attribute(element, kAXSubroleAttribute),
-                      subrole == kAXStandardWindowSubrole || subrole == kAXDialogSubrole,
-                      let id = windowID(element) else { continue }
-                let title: String = attribute(element, kAXTitleAttribute) ?? ""
-                windows.append(WindowInfo(
-                    id: id,
-                    element: element,
-                    app: app,
-                    title: title.isEmpty ? (app.localizedName ?? "") : title,
-                    isMinimized: attribute(element, kAXMinimizedAttribute) ?? false
-                ))
+            let elements: [AXUIElement]? = read(appElement, kAXWindowsAttribute)
+            if !unresponsive, let elements {
+                for element in elements {
+                    if ContinuousClock.now >= deadline {
+                        switcherLogger.warning("window scan budget exceeded, skipped the rest of the windows of app: \(app.localizedName ?? "pid \(app.processIdentifier)", privacy: .public)")
+                        budgetExceeded = true
+                        break
+                    }
+                    guard let subrole: String = read(element, kAXSubroleAttribute),
+                          subrole == kAXStandardWindowSubrole || subrole == kAXDialogSubrole,
+                          let id = windowID(element) else {
+                        if unresponsive { break }
+                        continue
+                    }
+                    let title: String = read(element, kAXTitleAttribute) ?? ""
+                    let isMinimized: Bool = read(element, kAXMinimizedAttribute) ?? false
+                    // A failed read here would give a wrong title or state.
+                    if unresponsive { break }
+                    windows.append(WindowInfo(
+                        id: id,
+                        element: element,
+                        app: app,
+                        title: title.isEmpty ? (app.localizedName ?? "") : title,
+                        isMinimized: isMinimized
+                    ))
+                }
+            }
+            if unresponsive {
+                switcherLogger.warning("app does not respond to AX calls, skipped the rest of its windows: \(app.localizedName ?? "pid \(app.processIdentifier)", privacy: .public)")
             }
         }
         return windows
